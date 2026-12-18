@@ -5,8 +5,8 @@
 ![Zellij 0.44.2](https://img.shields.io/badge/Zellij-0.44.2-blue)
 
 Save a named **Zellij workspace snapshot** that captures the layout **plus the Claude Code
-chat session running in each pane** — so `zellij --layout <name>` after a reboot brings back
-the exact panes *and* resumes the exact Claude conversations.
+and Antigravity CLI (`agy`) chat sessions running in each pane** — so `zellij --layout <name>`
+after a reboot brings back the exact panes *and* resumes the exact conversations.
 
 > Think of it as the **Zellij counterpart to [`tmux-assistant-resurrect`](https://github.com/timvw/tmux-assistant-resurrect)**:
 > same idea (a `SessionStart` hook records each session id; restore re-runs `claude --resume`),
@@ -16,11 +16,11 @@ the exact panes *and* resumes the exact Claude conversations.
 ```console
 $ snap my-workspace
 ✓ saved snapshot: my-workspace
-  2 claude pane(s) will resume · 0 already pinned · 0 without a marker
+  2 agent pane(s) will resume · 0 already pinned · 0 without a marker
 
 # ... reboot ...
 
-$ zellij --layout my-workspace     # panes restored; both claude chats resume automatically
+$ zellij --layout my-workspace     # panes restored; claude & agy chats resume automatically
 ```
 
 > A short recorded demo can be produced with [`docs/record-demo.sh`](docs/record-demo.sh).
@@ -40,22 +40,22 @@ right conversation.
 ## How it works
 
 ```
- Claude SessionStart hook            zellij-claude-restore.wasm (on `snap`)
- ──────────────────────              ───────────────────────────────────
- writes /tmp/zellij-<uid>/           dump layout KDL ─► for each `claude` pane,
- claude-sessions/<cwd>.session  ──►  look up its cwd's marker ─► inject
-   = the live session UUID           args "--resume" "<uuid>" ─► save snapshot
+ Claude / agy session hooks          zellij-claude-restore.wasm (on `snap`)
+ ──────────────────────────          ──────────────────────────────────────
+ writes /tmp/zellij-<uid>/           dump layout KDL ─► for each `claude` / `agy` pane,
+   claude-sessions/<cwd>.session ──► look up its agent's cwd marker ─► inject
+   agy-sessions/<cwd>.session        args "--resume" "<uuid>" ─► save snapshot
 ```
 
 - **`snap <name>`** triggers the plugin over `zellij pipe`, which dumps the current layout,
-  enriches every `claude` pane, and writes `~/.config/zellij/layouts/<name>.kdl`.
-- **`zellij --layout <name>`** restores it; each claude pane resumes its conversation.
+  enriches every interactive `claude` and `agy` pane, and writes `~/.config/zellij/layouts/<name>.kdl`.
+- **`zellij --layout <name>`** restores it; each pinned agent pane resumes its conversation.
 
 ## Requirements
 
 - **Zellij `0.44.x`** — plugin ABI is version-pinned (`zellij-tile = "=0.44.2"`). A prebuilt
   `.wasm` only works on a matching zellij; otherwise build from source against your version.
-- **Claude Code** with `SessionStart` hooks.
+- **Claude Code** (with `SessionStart` hooks) and/or **Antigravity CLI (`agy`)** (with `SessionStart` + `PreInvocation` hooks).
 - `python3` (for the hook), and `rustup` + `wasm32-wasip1` target *if* building from source.
 
 ## Install
@@ -78,12 +78,13 @@ It will:
 1. Install the plugin to `~/.config/zellij/plugins/zellij-claude-restore.wasm`
 2. Pre-grant the plugin's permissions in `~/.cache/zellij/permissions.kdl`
 3. Source the `snap` helpers for fish / bash / zsh
-4. Copy the SessionStart hook to `~/.claude/hooks/`
+4. Copy the Claude hook to `~/.claude/hooks/` and the `agy` hook to `~/.gemini/config/hooks/`
 
-### Two manual steps (by design)
+### Manual steps (by design)
 
-**1. Register the hook in `~/.claude/settings.json`** — the installer never edits your Claude
-settings for you. Merge this into `.hooks.SessionStart` (keep any existing hooks):
+The installer never edits your `~/.claude/settings.json` or `~/.gemini/config/hooks.json`.
+
+**1. Claude Code — register the hook in `~/.claude/settings.json`** (merge into `.hooks.SessionStart`, keeping any existing hooks):
 
 ```json
 {
@@ -99,7 +100,31 @@ settings for you. Merge this into `.hooks.SessionStart` (keep any existing hooks
 Verify: start a fresh `claude` somewhere, then check
 `ls /tmp/zellij-$(id -u)/claude-sessions/` for a marker file.
 
-**2. Open a new shell** (or re-`source` your rc) so `snap` is on your PATH.
+**2. Antigravity CLI (`agy`) — register BOTH `SessionStart` and `PreInvocation` in `~/.gemini/config/hooks.json`** (merge into `.hooks`, keeping any existing hooks):
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 /home/<you>/.gemini/config/hooks/zellij-agy-session-marker.py"
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 /home/<you>/.gemini/config/hooks/zellij-agy-session-marker.py"
+      }
+    ]
+  }
+}
+```
+
+Verify: start or resume `agy` somewhere, then check
+`ls /tmp/zellij-$(id -u)/agy-sessions/` for a marker file.
+
+**3. Open a new shell** (or re-`source` your rc) so `snap` is on your PATH.
 
 ## Usage
 
@@ -116,30 +141,32 @@ zellij --layout my-workspace   # restore — claude panes resume via --resume
 
 ```
 ✓ saved snapshot: my-workspace
-  2 claude pane(s) will resume · 0 already pinned · 0 without a marker
+  2 agent pane(s) will resume · 0 already pinned · 0 without a marker
 ```
 
-**Auto-enter (default).** On restore, panes running `claude` that `snap` could pin
-resume **automatically** — no keypress. Only recognized-and-pinned claude panes
-auto-launch; every other command pane keeps Zellij's safe suspended default
+**Auto-enter (default).** On restore, panes running `claude` or `agy` that `snap` could pin
+resume **automatically** — no keypress. Only recognized-and-pinned interactive agent panes
+auto-launch; every other command pane (and non-interactive `agy` subcommands/flags like
+`agy server`, `agy mcp`, `agy -p …`) keeps Zellij's safe suspended default
 (`Press ENTER to run: …`), so restore never auto-runs an arbitrary command. Prefer
 the old behavior? Use `snap --manual <name>` (or set `ZCS_NO_AUTO_ENTER=1`) and each
-claude pane waits for ENTER too.
+agent pane waits for ENTER too.
 
 **One-key snapshot.** Bind a key to snapshot without typing a name — see
 [`layouts/keybind.kdl.example`](layouts/keybind.kdl.example) (uses Zellij's
 `MessagePlugin` keybind action; restore with `zellij --layout quicksnap`).
 
-**Renamed / symlinked claude binary?** By default only a command whose basename is
-`claude` is enriched. If yours is e.g. `claude-code`, set `ZCS_CLAUDE_CMD=claude-code`
-(or, for the resident-plugin layout, `claude_command "claude-code"` in the plugin
-block — see [`layouts/default.kdl.example`](layouts/default.kdl.example)). A wrapper
-that runs claude as an *argument* (`npx claude`) is not detected.
+**Renamed / symlinked binaries?** By default commands whose basename is `claude` or `agy`
+are enriched. Override with `ZCS_CLAUDE_CMD=claude-code` and/or `ZCS_AGY_CMD=agy-dev`
+(or, for the resident-plugin layout, `claude_command "claude-code"` / `agy_command "agy-dev"`
+in the plugin block — see [`layouts/default.kdl.example`](layouts/default.kdl.example)).
+A wrapper that runs an agent as an *argument* (`npx claude`) is not detected.
 
 ## Notes & limitations
 
-- **One claude pane per cwd.** Markers are keyed by working directory, so two `claude` panes in
-  the *same* cwd share one UUID — only one resumes cleanly. Use distinct cwds.
+- **One pane per agent per cwd.** Markers are namespaced per agent (`claude-sessions/` and
+  `agy-sessions/`), so a `claude` pane and an `agy` pane can safely share the same cwd without
+  colliding. Two panes of the *same* agent in the same cwd still share one marker — use distinct cwds.
 - **`--resume`, not `--session-id`.** `claude --session-id <uuid>` only *assigns* an ID to a new
   session and errors if the UUID already exists; `--resume` is the flag that re-opens it.
 - **Redeploying the plugin?** Zellij caches the compiled `.wasm` per session and won't pick up a

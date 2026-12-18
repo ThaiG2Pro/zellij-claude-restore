@@ -37,6 +37,10 @@ snap() {
     if [ -n "${ZCS_CLAUDE_CMD:-}" ]; then
         kv="${kv:+$kv,}claude_command=$ZCS_CLAUDE_CMD"
     fi
+    # Treat a renamed/symlinked agy binary as agy (e.g. ZCS_AGY_CMD=agy-dev).
+    if [ -n "${ZCS_AGY_CMD:-}" ]; then
+        kv="${kv:+$kv,}agy_command=$ZCS_AGY_CMD"
+    fi
     local pipe_args=()
     [ -n "$kv" ] && pipe_args=(--args "$kv")
 
@@ -70,9 +74,9 @@ __snap_report() {
     pinned="$(printf '%s' "$json" | grep -o '"already_pinned":[0-9]*' | grep -o '[0-9]*')"
     missing="$(printf '%s' "$json" | grep -o '"missing_marker":[0-9]*' | grep -o '[0-9]*')"
     [ -n "$enriched" ] || return 0
-    echo "  $enriched claude pane(s) will resume · $pinned already pinned · $missing without a marker"
+    echo "  $enriched agent pane(s) will resume · $pinned already pinned · $missing without a marker"
     if [ "${missing:-0}" -gt 0 ] 2>/dev/null; then
-        echo "  ⚠ $missing claude pane(s) had no session marker — is the SessionStart hook installed?"
+        echo "  ⚠ $missing agent pane(s) had no session marker — are the Claude/agy session hooks installed?"
     fi
 }
 
@@ -86,7 +90,7 @@ snap-list() {
         any=1
         local nm resumable when
         nm="$(basename "$f" .kdl)"
-        resumable="$(grep -o -- '--resume' "$f" 2>/dev/null | wc -l | tr -d ' ')"
+        resumable="$(grep -oE '"(--resume(=[^"]*)?|--conversation(=[^"]*)?|-r(=[^"]*)?)"' "$f" 2>/dev/null | wc -l | tr -d ' ')"
         when="$(date -r "$f" '+%Y-%m-%d %H:%M' 2>/dev/null || echo '?')"
         printf '%-24s %s  %s resumable\n' "$nm" "$when" "$resumable"
     done

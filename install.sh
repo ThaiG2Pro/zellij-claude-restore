@@ -12,9 +12,10 @@
 #   1. Puts zellij-claude-restore.wasm in ~/.config/zellij/plugins/
 #   2. Pre-grants the plugin's ReadApplicationState/ChangeApplicationState permission
 #   3. Sources the snap helpers for your shell (fish/bash/zsh)
-#   4. Copies the SessionStart hook into ~/.claude/hooks/
-#   5. PRINTS the ~/.claude/settings.json snippet you must add by hand
-#      (we never edit your Claude settings for you)
+#   4. Copies the Claude hook into ~/.claude/hooks/ and the Antigravity (agy)
+#      hook into ~/.gemini/config/hooks/
+#   5. PRINTS the ~/.claude/settings.json and ~/.gemini/config/hooks.json
+#      snippets you must add by hand (we never edit your configs for you)
 
 set -euo pipefail
 
@@ -29,6 +30,8 @@ PLUGIN_PATH="$PLUGIN_DIR/zellij-claude-restore.wasm"
 PERMS="$HOME/.cache/zellij/permissions.kdl"
 HOOK_SRC="$SCRIPT_DIR/hooks/session-marker.py"
 HOOK_DST="$HOME/.claude/hooks/zellij-claude-session-marker.py"
+AGY_HOOK_SRC="$SCRIPT_DIR/hooks/agy-session-marker.py"
+AGY_HOOK_DST="$HOME/.gemini/config/hooks/zellij-agy-session-marker.py"
 
 say()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!  \033[0m %s\n' "$*"; }
@@ -134,22 +137,28 @@ fi
 add_source_line "$HOME/.bashrc" "$SCRIPT_DIR/shell/snap.bash" || true
 add_source_line "$HOME/.zshrc"  "$SCRIPT_DIR/shell/snap.zsh"  || true
 
-# --- 4. SessionStart hook (file copy only — settings.json stays manual) ---
+# --- 4. Session marker hooks (file copy only — user configs stay manual) --
 if [ -f "$HOOK_SRC" ]; then
     install -D -m 0755 "$HOOK_SRC" "$HOOK_DST"
-    say "Installed SessionStart hook at $HOOK_DST"
+    say "Installed Claude SessionStart hook at $HOOK_DST"
 else
-    warn "hook source not found at $HOOK_SRC — skipping hook copy"
+    warn "Claude hook source not found at $HOOK_SRC — skipping hook copy"
+fi
+if [ -f "$AGY_HOOK_SRC" ]; then
+    install -D -m 0755 "$AGY_HOOK_SRC" "$AGY_HOOK_DST"
+    say "Installed Antigravity (agy) session hook at $AGY_HOOK_DST"
+else
+    warn "agy hook source not found at $AGY_HOOK_SRC — skipping hook copy"
 fi
 
 # --- 5. manual steps ------------------------------------------------------
 cat <<EOF
 
 ────────────────────────────────────────────────────────────────────────
-✓ Install done. TWO manual steps remain:
+✓ Install done. Manual steps remain (we never edit your agent configs):
 
-1) Register the SessionStart hook in ~/.claude/settings.json (merge into any
-   existing "hooks", do NOT clobber). Add under .hooks.SessionStart:
+1) Claude Code — register the SessionStart hook in ~/.claude/settings.json
+   (merge into any existing "hooks", do NOT clobber):
 
    {
      "hooks": {
@@ -160,14 +169,37 @@ cat <<EOF
      }
    }
 
-   Then start a fresh \`claude\` somewhere and confirm a marker appears:
+   Verify by starting a fresh \`claude\` and checking:
      ls /tmp/zellij-\$(id -u)/claude-sessions/
 
-2) Open a NEW shell (or \`source\` your rc) so \`snap\` is available.
+2) Antigravity CLI (\`agy\`) — register BOTH SessionStart and PreInvocation in
+   ~/.gemini/config/hooks.json (merge into any existing "hooks", do NOT clobber):
+
+   {
+     "hooks": {
+       "SessionStart": [
+         {
+           "type": "command",
+           "command": "python3 $AGY_HOOK_DST"
+         }
+       ],
+       "PreInvocation": [
+         {
+           "type": "command",
+           "command": "python3 $AGY_HOOK_DST"
+         }
+       ]
+     }
+   }
+
+   Verify by starting or resuming \`agy\` and checking:
+     ls /tmp/zellij-\$(id -u)/agy-sessions/
+
+3) Open a NEW shell (or \`source\` your rc) so \`snap\` is available.
 
 Usage:
-   snap <name>        # save current Zellij+Claude layout as <name>
+   snap <name>        # save current Zellij + Claude/agy layout as <name>
    snap-list          # list snapshots
-   zellij --layout <name>   # restore (claude panes resume via --resume)
+   zellij --layout <name>   # restore (claude/agy panes resume via --resume)
 ────────────────────────────────────────────────────────────────────────
 EOF

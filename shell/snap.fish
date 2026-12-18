@@ -31,8 +31,12 @@ function snap --description 'Save a Zellij + Claude workspace snapshot'
         set -a kv auto_enter=false
     end
     # Treat a renamed/symlinked claude binary as claude (e.g. ZCS_CLAUDE_CMD=claude-code).
-    if set -q ZCS_CLAUDE_CMD
+    if set -q ZCS_CLAUDE_CMD; and test -n "$ZCS_CLAUDE_CMD"
         set -a kv claude_command=$ZCS_CLAUDE_CMD
+    end
+    # Treat a renamed/symlinked agy binary as agy (e.g. ZCS_AGY_CMD=agy-dev).
+    if set -q ZCS_AGY_CMD; and test -n "$ZCS_AGY_CMD"
+        set -a kv agy_command=$ZCS_AGY_CMD
     end
     set -l pipe_args
     if test (count $kv) -gt 0
@@ -67,9 +71,9 @@ function __snap_report --argument-names status_file
     set -l pinned (string match -rg '"already_pinned":([0-9]+)' -- $json)
     set -l missing (string match -rg '"missing_marker":([0-9]+)' -- $json)
     test -z "$enriched"; and return 0
-    echo "  $enriched claude pane(s) will resume · $pinned already pinned · $missing without a marker"
+    echo "  $enriched agent pane(s) will resume · $pinned already pinned · $missing without a marker"
     if test "$missing" -gt 0 2>/dev/null
-        echo "  ⚠ $missing claude pane(s) had no session marker — is the SessionStart hook installed?"
+        echo "  ⚠ $missing agent pane(s) had no session marker — are the Claude/agy session hooks installed?"
     end
 end
 
@@ -81,7 +85,7 @@ function snap-list --description 'List saved Zellij snapshots (name · date · r
         test -e $f; or continue
         set any 1
         set -l nm (basename $f .kdl)
-        set -l resumable (grep -o -- '--resume' $f 2>/dev/null | wc -l | string trim)
+        set -l resumable (grep -oE '"(--resume(=[^"]*)?|--conversation(=[^"]*)?|-r(=[^"]*)?)"' $f 2>/dev/null | wc -l | string trim)
         set -l when (date -r $f '+%Y-%m-%d %H:%M' 2>/dev/null; or echo '?')
         printf '%-24s %s  %s resumable\n' $nm $when $resumable
     end

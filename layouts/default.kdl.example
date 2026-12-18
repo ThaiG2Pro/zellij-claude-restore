@@ -15,12 +15,14 @@ layout {
     // so this is a 1-row bar; move/zoom it away if it bothers you.
     //
     // Optional config (per-snapshot `snap --args …` still overrides these):
-    //   auto_enter "false"          → restore claude panes suspended by default
+    //   auto_enter "false"           → restore agent panes suspended by default
     //   claude_command "claude-code" → treat a renamed binary as claude
+    //   agy_command "agy-dev"        → treat a renamed binary as agy
     pane size=1 borderless=true {
         plugin location="file:/home/YOU/.config/zellij/plugins/zellij-claude-restore.wasm" {
             // auto_enter "true"
             // claude_command "claude"
+            // agy_command "agy"
         }
     }
 }

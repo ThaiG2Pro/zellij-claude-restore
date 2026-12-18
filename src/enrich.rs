@@ -1,21 +1,35 @@
 use kdl::{KdlDocument, KdlEntry, KdlNode};
 
-/// Injected session-marker lookup: given an absolute cwd, returns the Claude
-/// session UUID for that directory, or `None` if no marker is present.
-/// In production (`main.rs`) this is `&|cwd| resolve_session_uuid(cwd)`;
-/// in tests it is an inline stub such as `|_| Some("00000000-…".into())`.
+/// Supported CLI coding agents whose sessions can be restored via `--resume`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentKind {
+    Claude,
+    Agy,
+}
+
+/// Injected session-marker lookup (Claude-only, backwards-compatible): given an
+/// absolute cwd, returns the Claude session UUID for that directory, or `None`
+/// if no marker is present.
+#[cfg_attr(not(test), allow(dead_code))]
 pub type SessionResolver<'a> = dyn Fn(&str) -> Option<String> + 'a;
 
-/// What `enrich_layout` did — a summary the caller can surface to the user so a
-/// snapshot isn't just a silent "a file appeared". Counts are over the *live*
-/// (non-template) `claude` panes only.
+/// Injected multi-agent session-marker lookup: given an [`AgentKind`] and an
+/// absolute cwd, returns the session/conversation UUID for that agent and
+/// directory, or `None` if no marker is present.
+/// In production (`main.rs`) this dispatches to `/tmp/claude-sessions` for
+/// [`AgentKind::Claude`] and `/tmp/agy-sessions` for [`AgentKind::Agy`].
+pub type AgentSessionResolver<'a> = dyn Fn(AgentKind, &str) -> Option<String> + 'a;
+
+/// What `enrich_layout` / `enrich_layout_with_agents` did — a summary the caller
+/// can surface to the user so a snapshot isn't just a silent "a file appeared".
+/// Counts are over the *live* (non-template, interactive) agent panes only.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct EnrichStats {
-    /// `claude` panes given a fresh `--resume <uuid>` this run.
+    /// Agent panes given a fresh `--resume <uuid>` this run.
     pub enriched: usize,
-    /// `claude` panes that already carried `--resume`/`--session-id` (left as-is).
+    /// Agent panes that already carried a resume/session flag (left as-is).
     pub already_pinned: usize,
-    /// `claude` panes whose session UUID could not be resolved (no marker / no cwd)
+    /// Agent panes whose session UUID could not be resolved (no marker / no cwd)
     /// — left bare, so they start a new chat on restore.
     pub missing_marker: usize,
     /// True if the KDL failed to parse and the raw layout was saved unchanged.
@@ -23,16 +37,19 @@ pub struct EnrichStats {
 }
 
 /// Tunables for enrichment.
-/// - `auto_enter`: drop `start_suspended` on pinned claude panes so they resume
-///   without ENTER (see [`enrich_layout`]).
+/// - `auto_enter`: drop `start_suspended` on pinned agent panes so they resume
+///   without ENTER (see [`enrich_layout_with_agents`]).
 /// - `claude_command`: the command **basename** treated as Claude. Defaults to
 ///   `"claude"`; override when the binary is renamed/symlinked (e.g. `claude-code`).
-///   Matched by basename only — a wrapper that runs claude as an *argument*
+/// - `agy_command`: the command **basename** treated as Antigravity CLI (`agy`).
+///   Defaults to `"agy"`.
+///   Matched by basename only — a wrapper that runs an agent as an *argument*
 ///   (e.g. `npx claude`) is not detected.
 #[derive(Debug, Clone)]
 pub struct EnrichConfig<'a> {
     pub auto_enter: bool,
     pub claude_command: &'a str,
+    pub agy_command: &'a str,
 }
 
 impl Default for EnrichConfig<'_> {
@@ -40,34 +57,59 @@ impl Default for EnrichConfig<'_> {
         Self {
             auto_enter: false,
             claude_command: "claude",
+            agy_command: "agy",
         }
     }
 }
 
-/// Backwards-compatible convenience wrapper: enrich with default config (no
-/// auto-enter, command `claude`) and discard the stats. This is the long-standing
-/// pure API the regression suite pins; the plugin calls [`enrich_layout`] directly.
-// (Only the test suite calls this now — the wasm binary uses `enrich_layout` — so it
-// reads as dead code in the non-test build; kept as the documented pure entry point.)
+/// Backwards-compatible convenience wrapper: enrich Claude panes with default
+/// config (no auto-enter, command `claude`) and discard the stats. This is the
+/// long-standing pure API the regression suite pins; the plugin calls
+/// [`enrich_layout_with_agents`] directly.
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn enrich_claude_panes(kdl: &str, resolve: &SessionResolver<'_>) -> String {
     enrich_layout(kdl, resolve, &EnrichConfig::default()).0
 }
 
-/// Parse the dumped layout KDL, inject `args "--resume" "<uuid>"` into every
-/// restorable claude pane whose session UUID can be resolved via `resolve`,
-/// and return the re-serialized KDL plus an [`EnrichStats`] summary. On any parse
-/// failure the original KDL is returned unchanged (with `parse_failed = true`) so
-/// the snapshot is still saved (just without enrichment).
-///
-/// When `cfg.auto_enter` is true, panes that end up with a resume id also have their
-/// `start_suspended` child dropped, so `claude --resume …` launches automatically
-/// on restore instead of waiting for ENTER. Only panes we recognize as claude AND
-/// can pin get auto-launched — every other command pane keeps the safe suspended
-/// default, so restore never auto-runs an arbitrary command.
+/// Backwards-compatible Claude-only layout enricher. Delegates to
+/// [`enrich_layout_with_agents`] with `agy` matching disabled so callers using
+/// a Claude-only [`SessionResolver`] see unchanged behavior and stats.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn enrich_layout(
     kdl: &str,
     resolve: &SessionResolver<'_>,
+    cfg: &EnrichConfig<'_>,
+) -> (String, EnrichStats) {
+    let claude_only_cfg = EnrichConfig {
+        auto_enter: cfg.auto_enter,
+        claude_command: cfg.claude_command,
+        agy_command: "",
+    };
+    enrich_layout_with_agents(
+        kdl,
+        &|agent, cwd| match agent {
+            AgentKind::Claude => resolve(cwd),
+            AgentKind::Agy => None,
+        },
+        &claude_only_cfg,
+    )
+}
+
+/// Parse the dumped layout KDL, inject `args "--resume" "<uuid>"` into every
+/// restorable interactive agent pane (`claude` or `agy`) whose session UUID can
+/// be resolved via `resolve`, and return the re-serialized KDL plus an
+/// [`EnrichStats`] summary. On any parse failure the original KDL is returned
+/// unchanged (with `parse_failed = true`) so the snapshot is still saved (just
+/// without enrichment).
+///
+/// When `cfg.auto_enter` is true, panes that end up with a resume id also have their
+/// `start_suspended` child dropped, so `<agent> --resume …` launches automatically
+/// on restore instead of waiting for ENTER. Only panes we recognize as an
+/// interactive agent AND can pin get auto-launched — every other command pane
+/// keeps the safe suspended default, so restore never auto-runs an arbitrary command.
+pub fn enrich_layout_with_agents(
+    kdl: &str,
+    resolve: &AgentSessionResolver<'_>,
     cfg: &EnrichConfig<'_>,
 ) -> (String, EnrichStats) {
     // zellij dumps KDL v1 syntax (it uses the kdl v4 crate), so parse and
@@ -104,15 +146,15 @@ pub(crate) fn is_template_node(name: &str) -> bool {
     )
 }
 
-/// Recursively walk the layout tree, enriching `claude` panes that hold live state.
-/// `inherited_base` is the nearest ancestor `cwd "…"` value, used to resolve
-/// relative pane `cwd` properties to absolute paths.
+/// Recursively walk the layout tree, enriching interactive agent panes that hold
+/// live state. `inherited_base` is the nearest ancestor `cwd "…"` value, used to
+/// resolve relative pane `cwd` properties to absolute paths.
 pub(crate) fn enrich_nodes(
     nodes: &mut [KdlNode],
     inherited_base: Option<String>,
     in_template: bool,
     cfg: &EnrichConfig<'_>,
-    resolve: &SessionResolver<'_>,
+    resolve: &AgentSessionResolver<'_>,
     stats: &mut EnrichStats,
 ) {
     // A `cwd "…"` child node sets the base cwd for this scope (e.g. the top-level
@@ -236,23 +278,92 @@ fn strip_command_pane(node: &mut KdlNode) {
     }
 }
 
+/// Subcommands of `agy` that do not run an interactive chat session and must
+/// never receive `--resume` or have `start_suspended` dropped.
+const AGY_NON_INTERACTIVE_SUBCOMMANDS: &[&str] = &[
+    "acp",
+    "agent",
+    "agents",
+    "agentview",
+    "changelog",
+    "conversations",
+    "help",
+    "install",
+    "login",
+    "logout",
+    "mcp",
+    "mic-serve",
+    "models",
+    "plugin",
+    "plugins",
+    "remote-control",
+    "server",
+    "update",
+    "usage",
+];
+
+fn detect_agent(node: &KdlNode, cfg: &EnrichConfig<'_>) -> Option<AgentKind> {
+    let cmd = node.entry("command")?.value().as_string()?;
+    let base = basename(cmd);
+    if !cfg.claude_command.is_empty() && base == cfg.claude_command {
+        Some(AgentKind::Claude)
+    } else if !cfg.agy_command.is_empty() && base == cfg.agy_command {
+        Some(AgentKind::Agy)
+    } else {
+        None
+    }
+}
+
+/// Returns true if an `agy` pane is running a non-interactive subcommand or
+/// headless/print/hub flag (`-p`, `--print`, `--prompt`, `--hub`, or `=` forms).
+pub(crate) fn is_non_interactive_agy(node: &KdlNode) -> bool {
+    let args: Vec<&str> = node
+        .children()
+        .and_then(|doc| doc.nodes().iter().find(|n| n.name().value() == "args"))
+        .map(|n| {
+            n.entries()
+                .iter()
+                .filter_map(|e| e.value().as_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if args
+        .first()
+        .is_some_and(|first| AGY_NON_INTERACTIVE_SUBCOMMANDS.contains(first))
+    {
+        return true;
+    }
+
+    args.iter().any(|arg| {
+        matches!(*arg, "-p" | "--print" | "--prompt" | "--hub")
+            || arg.starts_with("-p=")
+            || arg.starts_with("--print=")
+            || arg.starts_with("--prompt=")
+            || arg.starts_with("--hub=")
+    })
+}
+
 fn maybe_enrich_pane(
     node: &mut KdlNode,
     base_cwd: Option<&str>,
     cfg: &EnrichConfig<'_>,
-    resolve: &SessionResolver<'_>,
+    resolve: &AgentSessionResolver<'_>,
     stats: &mut EnrichStats,
 ) {
-    let is_claude = node
-        .entry("command")
-        .and_then(|e| e.value().as_string())
-        .map(|cmd| basename(cmd) == cfg.claude_command)
-        .unwrap_or(false);
-    if !is_claude {
+    let agent = match detect_agent(node, cfg) {
+        Some(a) => a,
+        None => return,
+    };
+
+    // Non-interactive `agy` invocations (subcommands like `server`/`acp`/
+    // `conversations` or `-p`/`--print`/`--prompt`/`--hub`) are left untouched
+    // and excluded from stats.
+    if agent == AgentKind::Agy && is_non_interactive_agy(node) {
         return;
     }
 
-    // Don't clobber a pane that already carries an explicit --resume / --session-id.
+    // Don't clobber a pane that already carries an explicit resume/session flag.
     // It's already resumable, so honor auto-enter for it too.
     if pane_has_session_id(node) {
         stats.already_pinned += 1;
@@ -271,12 +382,12 @@ fn maybe_enrich_pane(
         }
     };
 
-    match resolve(&full_cwd) {
+    match resolve(agent, &full_cwd) {
         Some(uuid) => {
             inject_session_id(node, &uuid);
             stats.enriched += 1;
             // Auto-launch on restore ONLY for panes we could actually pin — a bare
-            // `claude` with start_suspended dropped would auto-start a *new* chat.
+            // agent with start_suspended dropped would auto-start a *new* chat.
             if cfg.auto_enter {
                 drop_start_suspended(node);
             }
@@ -313,10 +424,13 @@ pub(crate) fn pane_has_session_id(node: &KdlNode) -> bool {
             doc.nodes().iter().any(|n| {
                 n.name().value() == "args"
                     && n.entries().iter().any(|e| {
-                        matches!(
-                            e.value().as_string(),
-                            Some("--resume") | Some("--session-id")
-                        )
+                        e.value().as_string().is_some_and(|arg| {
+                            matches!(arg, "--resume" | "--session-id" | "--conversation" | "-r")
+                                || arg.starts_with("--resume=")
+                                || arg.starts_with("--session-id=")
+                                || arg.starts_with("--conversation=")
+                                || arg.starts_with("-r=")
+                        })
                     })
             })
         })
@@ -364,11 +478,11 @@ mod tests {
         |_| None
     }
 
-    // EnrichConfig with the given auto_enter and the default command ("claude").
+    // EnrichConfig with the given auto_enter and default commands ("claude", "agy").
     fn cfg(auto_enter: bool) -> EnrichConfig<'static> {
         EnrichConfig {
             auto_enter,
-            claude_command: "claude",
+            ..EnrichConfig::default()
         }
     }
 
@@ -1295,6 +1409,7 @@ mod tests {
         let cfg = EnrichConfig {
             auto_enter: false,
             claude_command: "claude-code",
+            ..EnrichConfig::default()
         };
         let (result, stats) = enrich_layout(input, &resolver_some(), &cfg);
         assert!(
@@ -1323,6 +1438,7 @@ mod tests {
         let cfg = EnrichConfig {
             auto_enter: true,
             claude_command: "claude-code",
+            ..EnrichConfig::default()
         };
         let (result, stats) = enrich_layout(input, &resolver_some(), &cfg);
         assert!(result.contains("--resume"));
@@ -1331,5 +1447,373 @@ mod tests {
             "auto_enter applies to the configured command too"
         );
         assert_eq!(stats.enriched, 1);
+    }
+
+    // =========================================================================
+    // Multi-agent (agy + claude) enrichment tests (AC-001, AC-002, AC-003)
+    // =========================================================================
+
+    const AGY_UUID: &str = "22222222-2222-2222-2222-222222222222";
+
+    fn agent_resolver_both() -> impl Fn(AgentKind, &str) -> Option<String> {
+        |agent, _cwd| match agent {
+            AgentKind::Claude => Some(UUID.to_string()),
+            AgentKind::Agy => Some(AGY_UUID.to_string()),
+        }
+    }
+
+    #[test]
+    fn test_ac_001_mixed_claude_and_agy_same_cwd_no_collision() {
+        let input = r#"layout {
+    cwd "/home/user/project"
+    pane command="claude" {
+        start_suspended true
+    }
+    pane command="agy" {
+        start_suspended true
+    }
+    pane command="vim" {
+        start_suspended true
+    }
+}
+"#;
+        let (result, stats) = enrich_layout_with_agents(input, &agent_resolver_both(), &cfg(true));
+        assert_eq!(stats.enriched, 2);
+        assert_eq!(stats.already_pinned, 0);
+        assert_eq!(stats.missing_marker, 0);
+        assert!(!stats.parse_failed);
+
+        let doc = KdlDocument::parse_v1(&result).expect("output must be valid KDL v1");
+        let layout = doc.nodes().first().unwrap().children().unwrap();
+        let panes: Vec<&KdlNode> = layout
+            .nodes()
+            .iter()
+            .filter(|n| n.name().value() == "pane")
+            .collect();
+        assert_eq!(panes.len(), 3);
+
+        // claude pane gets claude UUID and drops start_suspended
+        let claude_args: Vec<&str> = panes[0]
+            .children()
+            .unwrap()
+            .nodes()
+            .iter()
+            .find(|n| n.name().value() == "args")
+            .unwrap()
+            .entries()
+            .iter()
+            .filter_map(|e| e.value().as_string())
+            .collect();
+        assert_eq!(claude_args, vec!["--resume", UUID]);
+        assert!(
+            panes[0]
+                .children()
+                .unwrap()
+                .nodes()
+                .iter()
+                .all(|n| n.name().value() != "start_suspended")
+        );
+
+        // agy pane gets agy UUID (different namespace) and drops start_suspended
+        let agy_args: Vec<&str> = panes[1]
+            .children()
+            .unwrap()
+            .nodes()
+            .iter()
+            .find(|n| n.name().value() == "args")
+            .unwrap()
+            .entries()
+            .iter()
+            .filter_map(|e| e.value().as_string())
+            .collect();
+        assert_eq!(agy_args, vec!["--resume", AGY_UUID]);
+        assert!(
+            panes[1]
+                .children()
+                .unwrap()
+                .nodes()
+                .iter()
+                .all(|n| n.name().value() != "start_suspended")
+        );
+
+        // vim pane keeps start_suspended and is untouched
+        assert!(
+            panes[2]
+                .children()
+                .unwrap()
+                .nodes()
+                .iter()
+                .any(|n| n.name().value() == "start_suspended")
+        );
+    }
+
+    #[test]
+    fn test_ac_001_agy_missing_marker_keeps_start_suspended() {
+        let input = r#"layout {
+    cwd "/home/user/project"
+    pane command="agy" {
+        start_suspended true
+    }
+}
+"#;
+        let resolver = |agent: AgentKind, _cwd: &str| match agent {
+            AgentKind::Claude => Some(UUID.to_string()),
+            AgentKind::Agy => None,
+        };
+        let (result, stats) = enrich_layout_with_agents(input, &resolver, &cfg(true));
+        assert_eq!(stats.enriched, 0);
+        assert_eq!(stats.missing_marker, 1);
+        assert!(!result.contains("--resume"));
+        assert!(
+            result.contains("start_suspended"),
+            "AC-001: unpinned agy pane must keep start_suspended even under auto_enter"
+        );
+    }
+
+    #[test]
+    fn test_ac_001_agy_in_template_not_enriched() {
+        for template_name in &[
+            "new_tab_template",
+            "tab_template",
+            "swap_tiled_layout",
+            "swap_floating_layout",
+        ] {
+            let input = format!(
+                r#"layout {{
+    cwd "/home/user"
+    {template} {{
+        pane command="agy" {{
+            start_suspended true
+        }}
+    }}
+}}
+"#,
+                template = template_name
+            );
+            let (result, stats) =
+                enrich_layout_with_agents(&input, &agent_resolver_both(), &cfg(true));
+            assert!(
+                !result.contains("--resume"),
+                "AC-001: agy pane inside {} must not be enriched",
+                template_name
+            );
+            assert_eq!(stats.enriched, 0);
+            assert_eq!(stats.missing_marker, 0);
+        }
+    }
+
+    #[test]
+    fn test_ac_001_agy_relative_cwd_and_idempotent() {
+        let input = r#"layout {
+    cwd "/home/user"
+    pane command="agy" cwd="app" {
+        start_suspended true
+    }
+}
+"#;
+        let resolver = |agent: AgentKind, cwd: &str| {
+            if agent == AgentKind::Agy && cwd == "/home/user/app" {
+                Some(AGY_UUID.to_string())
+            } else {
+                None
+            }
+        };
+        let (first, stats1) = enrich_layout_with_agents(input, &resolver, &cfg(false));
+        assert_eq!(stats1.enriched, 1);
+        assert!(first.contains(AGY_UUID));
+
+        let (second, stats2) = enrich_layout_with_agents(&first, &resolver, &cfg(false));
+        assert_eq!(first, second, "AC-001: agy enrichment must be idempotent");
+        assert_eq!(stats2.already_pinned, 1);
+        assert_eq!(stats2.enriched, 0);
+    }
+
+    #[test]
+    fn test_ac_002_agy_already_pinned_all_flag_forms() {
+        let cases = [
+            r#"args "--resume" "existing-id""#,
+            r#"args "--conversation" "existing-id""#,
+            r#"args "-r" "existing-id""#,
+            r#"args "--resume=existing-id""#,
+            r#"args "--conversation=existing-id""#,
+            r#"args "-r=existing-id""#,
+        ];
+        for args_line in &cases {
+            let input = format!(
+                r#"layout {{
+    cwd "/home/user"
+    pane command="agy" {{
+        {args}
+        start_suspended true
+    }}
+}}
+"#,
+                args = args_line
+            );
+            let (result, stats) =
+                enrich_layout_with_agents(&input, &agent_resolver_both(), &cfg(true));
+            assert_eq!(
+                stats.already_pinned, 1,
+                "AC-002: {} must be counted as already_pinned",
+                args_line
+            );
+            assert_eq!(
+                stats.enriched, 0,
+                "AC-002: {} must not be double-injected",
+                args_line
+            );
+            assert!(
+                !result.contains(AGY_UUID),
+                "AC-002: {} must not inject marker UUID",
+                args_line
+            );
+            assert!(
+                !result.contains("start_suspended"),
+                "AC-002: auto_enter must drop start_suspended on already-pinned agy pane ({})",
+                args_line
+            );
+        }
+    }
+
+    #[test]
+    fn test_ac_002_agy_non_interactive_subcommands_skipped() {
+        let subcommands = [
+            "acp",
+            "agent",
+            "agents",
+            "agentview",
+            "changelog",
+            "conversations",
+            "help",
+            "install",
+            "login",
+            "logout",
+            "mcp",
+            "mic-serve",
+            "models",
+            "plugin",
+            "plugins",
+            "remote-control",
+            "server",
+            "update",
+            "usage",
+        ];
+        for sub in &subcommands {
+            let input = format!(
+                r#"layout {{
+    cwd "/home/user"
+    pane command="agy" {{
+        args "{sub}"
+        start_suspended true
+    }}
+}}
+"#,
+                sub = sub
+            );
+            let (result, stats) =
+                enrich_layout_with_agents(&input, &agent_resolver_both(), &cfg(true));
+            assert_eq!(
+                stats,
+                EnrichStats::default(),
+                "AC-002: non-interactive subcommand '{}' must not be counted in stats",
+                sub
+            );
+            assert!(
+                !result.contains("--resume"),
+                "AC-002: non-interactive subcommand '{}' must not receive --resume",
+                sub
+            );
+            assert!(
+                result.contains("start_suspended"),
+                "AC-002: non-interactive subcommand '{}' must keep start_suspended",
+                sub
+            );
+        }
+    }
+
+    #[test]
+    fn test_ac_002_agy_print_and_hub_flags_skipped() {
+        let flag_cases = [
+            r#"args "-p" "summarize""#,
+            r#"args "--print" "summarize""#,
+            r#"args "--prompt" "summarize""#,
+            r#"args "--hub""#,
+            r#"args "-p=summarize""#,
+            r#"args "--print=summarize""#,
+            r#"args "--prompt=summarize""#,
+            r#"args "--hub=true""#,
+        ];
+        for args_line in &flag_cases {
+            let input = format!(
+                r#"layout {{
+    cwd "/home/user"
+    pane command="agy" {{
+        {args}
+        start_suspended true
+    }}
+}}
+"#,
+                args = args_line
+            );
+            let (result, stats) =
+                enrich_layout_with_agents(&input, &agent_resolver_both(), &cfg(true));
+            assert_eq!(
+                stats,
+                EnrichStats::default(),
+                "AC-002: {} must not be counted in stats",
+                args_line
+            );
+            assert!(
+                !result.contains("--resume"),
+                "AC-002: {} must not receive --resume",
+                args_line
+            );
+            assert!(
+                result.contains("start_suspended"),
+                "AC-002: {} must keep start_suspended",
+                args_line
+            );
+        }
+    }
+
+    #[test]
+    fn test_ac_003_custom_agy_command_and_backwards_compat() {
+        let input = r#"layout {
+    cwd "/home/user"
+    pane command="/opt/bin/agy-dev" {
+        start_suspended true
+    }
+}
+"#;
+        // Default config ignores agy-dev
+        let (default_res, default_stats) =
+            enrich_layout_with_agents(input, &agent_resolver_both(), &EnrichConfig::default());
+        assert_eq!(default_stats.enriched, 0);
+        assert!(!default_res.contains("--resume"));
+
+        // Custom agy_command matches basename
+        let custom_cfg = EnrichConfig {
+            auto_enter: true,
+            agy_command: "agy-dev",
+            ..EnrichConfig::default()
+        };
+        let (custom_res, custom_stats) =
+            enrich_layout_with_agents(input, &agent_resolver_both(), &custom_cfg);
+        assert_eq!(custom_stats.enriched, 1);
+        assert!(custom_res.contains(AGY_UUID));
+        assert!(!custom_res.contains("start_suspended"));
+
+        // Backwards-compatible enrich_layout (Claude-only) ignores agy panes completely
+        let agy_layout = r#"layout {
+    cwd "/home/user"
+    pane command="agy" {
+        start_suspended true
+    }
+}
+"#;
+        let (compat_res, compat_stats) =
+            enrich_layout(agy_layout, &resolver_some(), &EnrichConfig::default());
+        assert_eq!(compat_stats, EnrichStats::default());
+        assert!(!compat_res.contains("--resume"));
     }
 }
