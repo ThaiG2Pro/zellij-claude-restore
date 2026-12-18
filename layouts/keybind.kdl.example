@@ -1,25 +1,36 @@
-// OPTIONAL: bind a key to snapshot without typing `snap <name>`.
+// OPTIONAL: bind a key to snapshot without leaving your active pane.
 //
-// Zellij's `MessagePlugin` keybind action pipes straight to the plugin — same
-// `name "save"` + payload the `snap` shell helper sends, but from a keypress and
-// WITHOUT the blocking `zellij pipe` CLI call (so no timeout hang).
-//
-// The trade-off called out in ROADMAP.md: a keybind has no argument, so it can't
-// prompt for a name. The pragmatic fix is a fixed, well-known name (here
-// "quicksnap") that you restore with `zellij --layout quicksnap`. Keep `snap
-// <name>` for named snapshots; use the key for a fast "checkpoint now".
-//
-// Install: merge the `keybinds` block into ~/.config/zellij/config.kdl and replace
-// the absolute plugin path (zellij does NOT expand ~ in config/layout files).
-// Add `auto_enter "false"` under the braces to restore panes suspended.
+// Install: merge ONE (or both) of the bindings below into ~/.config/zellij/config.kdl
+// and replace /home/YOU with your actual absolute home path (Zellij does NOT expand ~
+// inside config.kdl).
 
 keybinds {
     shared_except "locked" {
-        // Ctrl y → save a snapshot named "quicksnap"
+        // Preset 1 (Recommended): One-key floating prompt (Ctrl y)
+        // Opens a small floating pane asking `Snapshot name [quicksnap]: `,
+        // defaults to "quicksnap" on Enter, prints the per-pane report, and
+        // auto-closes after 1.5s.
         bind "Ctrl y" {
+            Run "/home/YOU/.config/zellij/plugins/snap-prompt.sh" {
+                floating true
+                close_on_exit true
+                x "25%"
+                y "30%"
+                width "50%"
+                height "30%"
+            }
+        }
+
+        // Preset 2 (Silent instant checkpoint): Ctrl Alt y → saves "quicksnap"
+        // immediately via MessagePlugin without opening a pane.
+        // Add `exit_behavior "shell"` and `shell "/bin/bash"` (or your shell)
+        // to match `snap`'s default shell-on-exit behavior.
+        bind "Ctrl Alt y" {
             MessagePlugin "file:/home/YOU/.config/zellij/plugins/zellij-claude-restore.wasm" {
                 name "save"
                 payload "quicksnap"
+                exit_behavior "shell"
+                shell "/bin/bash"
             }
         }
     }

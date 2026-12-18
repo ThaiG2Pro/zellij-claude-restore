@@ -16,11 +16,13 @@ after a reboot brings back the exact panes *and* resumes the exact conversations
 ```console
 $ snap my-workspace
 ✓ saved snapshot: my-workspace
-  2 agent pane(s) will resume · 0 already pinned · 0 without a marker
+  • agy     ~/my-project/zellij-claude-restore  (5b860dac…)
+  • claude  ~/my-project/api-server             (a1b2c3d4…)
+→ Restore: snap-restore my-workspace
 
 # ... reboot ...
 
-$ zellij --layout my-workspace     # panes restored; claude & agy chats resume automatically
+$ snap-restore my-workspace     # panes restored; claude & agy chats resume automatically
 ```
 
 > A short recorded demo can be produced with [`docs/record-demo.sh`](docs/record-demo.sh).
@@ -129,20 +131,38 @@ Verify: start or resume `agy` somewhere, then check
 ## Usage
 
 ```bash
-snap my-workspace              # save the current Zellij + Claude layout
-snap --manual my-workspace     # ...but restore panes suspended (wait for ENTER)
-snap-list                      # list snapshots — name · date · resumable panes
-snap-rm my-workspace           # delete a snapshot (accepts multiple names)
-snap-clean                     # delete ALL snapshots (prompts; -f to skip)
-zellij --layout my-workspace   # restore — claude panes resume via --resume
+snap my-workspace                  # save the current Zellij + Claude/agy layout
+snap --manual my-workspace         # restore panes suspended (wait for ENTER)
+snap --close-on-exit my-workspace  # close agent panes automatically on exit
+snap --keep-banner my-workspace    # keep Zellij's Press ENTER/ESC banner on exit
+snap-restore my-workspace          # restore into fixed session 'my-workspace' (with conflict checks)
+snap-restore                       # interactive snapshot picker (fzf or numbered menu)
+snap-list                          # list snapshots — name · date · resumable panes
+snap-doctor                        # verify plugin, permissions, hooks, markers & sessions
+snap-rm my-workspace               # delete a snapshot (accepts multiple names)
+snap-clean                         # delete ALL snapshots (prompts; -f to skip)
 ```
 
-`snap` prints what it captured, e.g.:
+`snap` prints a per-pane summary of what it captured and how to restore it:
 
 ```
 ✓ saved snapshot: my-workspace
-  2 agent pane(s) will resume · 0 already pinned · 0 without a marker
+  • agy     ~/my-project/zellij-claude-restore  (5b860dac…)
+  • claude  ~/my-project/api-server             (a1b2c3d4…)
+→ Restore: snap-restore my-workspace
 ```
+
+**Safe restore (`snap-restore`).** `snap-restore [<name>]` restores into a fixed-name session
+(`zellij -s <name> --layout <name>`), automatically cleans up `EXITED` sessions of the same name,
+prompts `[A] Attach / [K] Kill & restore / [N] Cancel` if the session is already running, and warns
+before launching if another running `claude`/`agy` process already holds one of the snapshot's
+session UUIDs. Run `snap-restore` with no arguments to pick a snapshot interactively via `fzf`
+(with tab/pane/cwd preview) or a numbered shell menu fallback.
+
+**Agent exit behavior (`--shell-on-exit` default).** By default, `snap` wraps resumed agent panes in
+your shell (`<agent> --resume <uuid>; exec $SHELL`) so exiting Claude or `agy` drops cleanly into an
+interactive shell instead of Zellij's `Press ENTER/ESC` banner. Override per-snapshot with
+`--close-on-exit` or `--keep-banner`, or globally via `ZCS_EXIT_BEHAVIOR=shell|close|default`.
 
 **Auto-enter (default).** On restore, panes running `claude` or `agy` that `snap` could pin
 resume **automatically** — no keypress. Only recognized-and-pinned interactive agent panes
@@ -152,9 +172,13 @@ auto-launch; every other command pane (and non-interactive `agy` subcommands/fla
 the old behavior? Use `snap --manual <name>` (or set `ZCS_NO_AUTO_ENTER=1`) and each
 agent pane waits for ENTER too.
 
-**One-key snapshot.** Bind a key to snapshot without typing a name — see
-[`layouts/keybind.kdl.example`](layouts/keybind.kdl.example) (uses Zellij's
-`MessagePlugin` keybind action; restore with `zellij --layout quicksnap`).
+**One-key floating prompt.** Bind `Ctrl y` to launch `~/.config/zellij/plugins/snap-prompt.sh` in a
+small floating pane that asks `Snapshot name [quicksnap]: `, defaults to `quicksnap` on Enter, prints
+the report, and auto-closes — see [`layouts/keybind.kdl.example`](layouts/keybind.kdl.example) (also
+includes a silent `MessagePlugin` preset on `Ctrl Alt y`).
+
+**Diagnostics (`snap-doctor`).** Run `snap-doctor` any time to check your `.wasm` plugin, Zellij
+`permissions.kdl`, Claude and `agy` hook files/registrations, active marker counts, and Zellij sessions.
 
 **Renamed / symlinked binaries?** By default commands whose basename is `claude` or `agy`
 are enriched. Override with `ZCS_CLAUDE_CMD=claude-code` and/or `ZCS_AGY_CMD=agy-dev`

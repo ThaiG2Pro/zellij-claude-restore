@@ -7,6 +7,67 @@ pub enum AgentKind {
     Agy,
 }
 
+impl AgentKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+        }
+    }
+}
+
+/// What happens after a restored agent pane exits.
+/// - `Default`: bare command pane (`pane command="claude" { args "--resume" ... }`),
+///   which shows Zellij's Press ENTER/ESC banner on exit (preserves legacy behavior).
+/// - `Shell`: wrap in the user's shell (`pane command="<shell>" { args "-ic" "<agent> ...; exec <shell>" }`)
+///   so exiting the agent drops cleanly into an interactive shell.
+/// - `CloseOnExit`: add `close_on_exit true` on the agent pane so it closes automatically.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ExitBehavior {
+    #[default]
+    Default,
+    Shell,
+    CloseOnExit,
+}
+
+impl ExitBehavior {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "shell" | "shell-on-exit" | "shell_on_exit" => Self::Shell,
+            "close" | "close-on-exit" | "close_on_exit" => Self::CloseOnExit,
+            _ => Self::Default,
+        }
+    }
+}
+
+/// Per-pane enrichment outcome recorded in [`EnrichStats::panes`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneStatus {
+    Enriched,
+    AlreadyPinned,
+    MissingMarker,
+}
+
+impl PaneStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Enriched => "enriched",
+            Self::AlreadyPinned => "already_pinned",
+            Self::MissingMarker => "missing_marker",
+        }
+    }
+}
+
+/// Per-pane detail captured during enrichment for post-snap reporting.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnrichedPane {
+    pub agent: AgentKind,
+    pub cwd: String,
+    pub session_id: Option<String>,
+    pub status: PaneStatus,
+}
+
 /// Injected session-marker lookup (Claude-only, backwards-compatible): given an
 /// absolute cwd, returns the Claude session UUID for that directory, or `None`
 /// if no marker is present.
@@ -34,6 +95,8 @@ pub struct EnrichStats {
     pub missing_marker: usize,
     /// True if the KDL failed to parse and the raw layout was saved unchanged.
     pub parse_failed: bool,
+    /// Detailed per-pane records for post-snap reporting.
+    pub panes: Vec<EnrichedPane>,
 }
 
 /// Tunables for enrichment.
@@ -45,11 +108,17 @@ pub struct EnrichStats {
 ///   Defaults to `"agy"`.
 ///   Matched by basename only — a wrapper that runs an agent as an *argument*
 ///   (e.g. `npx claude`) is not detected.
+/// - `exit_behavior`: controls what happens when a restored agent exits
+///   (`Default`, `Shell`, or `CloseOnExit`).
+/// - `shell`: shell binary/path used when `exit_behavior == ExitBehavior::Shell`
+///   (defaults to `"bash"` if empty).
 #[derive(Debug, Clone)]
 pub struct EnrichConfig<'a> {
     pub auto_enter: bool,
     pub claude_command: &'a str,
     pub agy_command: &'a str,
+    pub exit_behavior: ExitBehavior,
+    pub shell: &'a str,
 }
 
 impl Default for EnrichConfig<'_> {
@@ -58,6 +127,8 @@ impl Default for EnrichConfig<'_> {
             auto_enter: false,
             claude_command: "claude",
             agy_command: "agy",
+            exit_behavior: ExitBehavior::Default,
+            shell: "bash",
         }
     }
 }
@@ -84,6 +155,8 @@ pub fn enrich_layout(
         auto_enter: cfg.auto_enter,
         claude_command: cfg.claude_command,
         agy_command: "",
+        exit_behavior: cfg.exit_behavior,
+        shell: cfg.shell,
     };
     enrich_layout_with_agents(
         kdl,
@@ -351,6 +424,29 @@ fn maybe_enrich_pane(
     resolve: &AgentSessionResolver<'_>,
     stats: &mut EnrichStats,
 ) {
+    let pane_cwd = node.entry("cwd").and_then(|e| e.value().as_string());
+    let resolved_cwd = resolve_cwd(pane_cwd, base_cwd);
+
+    // Check if this pane is already a shell-wrapped agent pane from a previous
+    // `ExitBehavior::Shell` snapshot (e.g. `bash -ic "agy --resume <uuid>; exec bash"`).
+    // Preserve it without double-wrapping, count as already_pinned, and honor auto_enter.
+    if let Some((agent, session_id)) = detect_shell_wrapped_agent(node, cfg) {
+        stats.already_pinned += 1;
+        stats.panes.push(EnrichedPane {
+            agent,
+            cwd: resolved_cwd.unwrap_or_default(),
+            session_id,
+            status: PaneStatus::AlreadyPinned,
+        });
+        if cfg.auto_enter {
+            drop_start_suspended(node);
+        }
+        if cfg.exit_behavior == ExitBehavior::CloseOnExit {
+            ensure_close_on_exit(node);
+        }
+        return;
+    }
+
     let agent = match detect_agent(node, cfg) {
         Some(a) => a,
         None => return,
@@ -364,20 +460,33 @@ fn maybe_enrich_pane(
     }
 
     // Don't clobber a pane that already carries an explicit resume/session flag.
-    // It's already resumable, so honor auto-enter for it too.
+    // It's already resumable, so honor auto-enter and exit_behavior for it too.
     if pane_has_session_id(node) {
+        let session_id = extract_pane_session_id(node);
         stats.already_pinned += 1;
+        stats.panes.push(EnrichedPane {
+            agent,
+            cwd: resolved_cwd.unwrap_or_default(),
+            session_id,
+            status: PaneStatus::AlreadyPinned,
+        });
         if cfg.auto_enter {
             drop_start_suspended(node);
         }
+        apply_exit_behavior(node, cfg);
         return;
     }
 
-    let pane_cwd = node.entry("cwd").and_then(|e| e.value().as_string());
-    let full_cwd = match resolve_cwd(pane_cwd, base_cwd) {
+    let full_cwd = match resolved_cwd {
         Some(cwd) => cwd,
         None => {
             stats.missing_marker += 1;
+            stats.panes.push(EnrichedPane {
+                agent,
+                cwd: String::new(),
+                session_id: None,
+                status: PaneStatus::MissingMarker,
+            });
             return;
         }
     };
@@ -386,14 +495,330 @@ fn maybe_enrich_pane(
         Some(uuid) => {
             inject_session_id(node, &uuid);
             stats.enriched += 1;
+            stats.panes.push(EnrichedPane {
+                agent,
+                cwd: full_cwd,
+                session_id: Some(uuid),
+                status: PaneStatus::Enriched,
+            });
             // Auto-launch on restore ONLY for panes we could actually pin — a bare
             // agent with start_suspended dropped would auto-start a *new* chat.
             if cfg.auto_enter {
                 drop_start_suspended(node);
             }
+            apply_exit_behavior(node, cfg);
         }
-        None => stats.missing_marker += 1,
+        None => {
+            stats.missing_marker += 1;
+            stats.panes.push(EnrichedPane {
+                agent,
+                cwd: full_cwd,
+                session_id: None,
+                status: PaneStatus::MissingMarker,
+            });
+        }
     }
+}
+
+fn apply_exit_behavior(node: &mut KdlNode, cfg: &EnrichConfig<'_>) {
+    match cfg.exit_behavior {
+        ExitBehavior::Default => {}
+        ExitBehavior::Shell => wrap_pane_in_shell(node, cfg.shell),
+        ExitBehavior::CloseOnExit => ensure_close_on_exit(node),
+    }
+}
+
+/// Add `close_on_exit true` child node if not already set on the pane.
+fn ensure_close_on_exit(node: &mut KdlNode) {
+    let has_entry = node.entry("close_on_exit").is_some();
+    let has_child = node.children().is_some_and(|doc| {
+        doc.nodes()
+            .iter()
+            .any(|n| n.name().value() == "close_on_exit")
+    });
+    if !has_entry && !has_child {
+        let mut child = KdlNode::new("close_on_exit");
+        child.push(KdlEntry::new(true));
+        node.ensure_children().nodes_mut().push(child);
+    }
+}
+
+/// Wrap an agent command pane in the user's shell so exiting the agent drops
+/// cleanly into an interactive shell instead of Zellij's Press ENTER/ESC banner:
+/// `pane command="<shell>" { args "-ic" "<agent> <args...>; exec <shell>" }`.
+fn wrap_pane_in_shell(node: &mut KdlNode, shell_cfg: &str) {
+    let shell = if shell_cfg.trim().is_empty() {
+        "bash"
+    } else {
+        shell_cfg.trim()
+    };
+
+    let orig_cmd = match node.entry("command").and_then(|e| e.value().as_string()) {
+        Some(c) => c.to_string(),
+        None => return,
+    };
+
+    let orig_args: Vec<String> = node
+        .children()
+        .and_then(|doc| doc.nodes().iter().find(|n| n.name().value() == "args"))
+        .map(|n| {
+            n.entries()
+                .iter()
+                .filter_map(|e| e.value().as_string().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut cmd_parts = Vec::with_capacity(1 + orig_args.len());
+    cmd_parts.push(shell_quote(&orig_cmd));
+    for arg in &orig_args {
+        cmd_parts.push(shell_quote(arg));
+    }
+    let script = format!("{}; exec {}", cmd_parts.join(" "), shell_quote(shell));
+
+    // Update the `command` property to the shell.
+    if let Some(entry) = node
+        .entries_mut()
+        .iter_mut()
+        .find(|e| e.name().map(|n| n.value()) == Some("command"))
+    {
+        *entry = KdlEntry::new_prop("command", shell.to_string());
+    }
+
+    // Replace (or insert) the `args` child node with `args "-ic" "<script>"`.
+    let children = node.ensure_children();
+    if let Some(args) = children
+        .nodes_mut()
+        .iter_mut()
+        .find(|n| n.name().value() == "args")
+    {
+        args.entries_mut().clear();
+        args.push(KdlEntry::new("-ic"));
+        args.push(KdlEntry::new(script));
+    } else {
+        let mut args = KdlNode::new("args");
+        args.push(KdlEntry::new("-ic"));
+        args.push(KdlEntry::new(script));
+        children.nodes_mut().push(args);
+    }
+}
+
+/// Shell-quote a token safely for bash/zsh/sh/fish. Safe bare characters pass
+/// through unquoted for readability; anything else is wrapped in single quotes.
+pub(crate) fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'_' | b'.' | b'/' | b'-' | b':' | b'@' | b'+' | b'=')
+        })
+    {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Recognize an already shell-wrapped agent pane (e.g. from a previous snap with
+/// `ExitBehavior::Shell`): `command="bash"` (or `zsh`/`fish`/`sh`/configured shell)
+/// with `args "-ic"` or `"-c"` whose command runs `<agent> ... --resume <uuid> ...`.
+fn detect_shell_wrapped_agent(
+    node: &KdlNode,
+    cfg: &EnrichConfig<'_>,
+) -> Option<(AgentKind, Option<String>)> {
+    let cmd = node.entry("command")?.value().as_string()?;
+    let cmd_base = basename(cmd);
+    let cfg_shell_base = basename(cfg.shell.trim());
+    let is_shell = matches!(cmd_base, "bash" | "zsh" | "fish" | "sh" | "dash" | "ksh")
+        || (!cfg_shell_base.is_empty() && cmd_base == cfg_shell_base);
+    if !is_shell {
+        return None;
+    }
+
+    let args: Vec<&str> = node
+        .children()?
+        .nodes()
+        .iter()
+        .find(|n| n.name().value() == "args")?
+        .entries()
+        .iter()
+        .filter_map(|e| e.value().as_string())
+        .collect();
+
+    // Find `-ic` or `-c` followed by the script string.
+    let script = args
+        .windows(2)
+        .find(|w| matches!(w[0], "-ic" | "-c"))
+        .map(|w| w[1])?;
+
+    let tokens = tokenize_first_command(script);
+    let first = tokens.first()?;
+    let agent_base = basename(first);
+    let agent = if !cfg.claude_command.is_empty() && agent_base == cfg.claude_command {
+        AgentKind::Claude
+    } else if !cfg.agy_command.is_empty() && agent_base == cfg.agy_command {
+        AgentKind::Agy
+    } else {
+        return None;
+    };
+
+    let arg_refs: Vec<&str> = tokens[1..].iter().map(|s| s.as_str()).collect();
+    if !args_have_session_flag(&arg_refs) {
+        return None;
+    }
+    let session_id = extract_session_id_from_args(&arg_refs);
+    Some((agent, session_id))
+}
+
+/// Tokenize the first command (up to `;`, `&&`, `||`) of a shell command string,
+/// respecting single and double quotes.
+fn tokenize_first_command(script: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = script.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            ';' | '&' | '|' => break,
+            c if c.is_whitespace() => {
+                if !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn args_have_session_flag(args: &[&str]) -> bool {
+    args.iter().any(|arg| {
+        matches!(*arg, "--resume" | "--session-id" | "--conversation" | "-r")
+            || arg.starts_with("--resume=")
+            || arg.starts_with("--session-id=")
+            || arg.starts_with("--conversation=")
+            || arg.starts_with("-r=")
+    })
+}
+
+fn extract_session_id_from_args(args: &[&str]) -> Option<String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if matches!(*arg, "--resume" | "--session-id" | "--conversation" | "-r") {
+            return iter.next().map(|s| (*s).to_string());
+        }
+        for prefix in ["--resume=", "--session-id=", "--conversation=", "-r="] {
+            if let Some(val) = arg.strip_prefix(prefix) {
+                if !val.is_empty() {
+                    return Some(val.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn extract_pane_session_id(node: &KdlNode) -> Option<String> {
+    let args: Vec<&str> = node
+        .children()?
+        .nodes()
+        .iter()
+        .find(|n| n.name().value() == "args")?
+        .entries()
+        .iter()
+        .filter_map(|e| e.value().as_string())
+        .collect();
+    extract_session_id_from_args(&args)
+}
+
+/// Format `.last-save.json` payload containing both backward-compatible top-level
+/// counters and the detailed `panes` array.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn format_status_json(name: &str, stats: &EnrichStats, ok: bool) -> String {
+    let mut panes_json = String::from("[");
+    for (idx, p) in stats.panes.iter().enumerate() {
+        if idx > 0 {
+            panes_json.push(',');
+        }
+        let sid = match &p.session_id {
+            Some(id) => format!("\"{}\"", json_escape(id)),
+            None => "null".to_string(),
+        };
+        panes_json.push_str(&format!(
+            "{{\"agent\":\"{}\",\"cwd\":\"{}\",\"session_id\":{},\"status\":\"{}\"}}",
+            p.agent.as_str(),
+            json_escape(&p.cwd),
+            sid,
+            p.status.as_str()
+        ));
+    }
+    panes_json.push(']');
+    format!(
+        "{{\"ok\":{},\"name\":\"{}\",\"enriched\":{},\"already_pinned\":{},\"missing_marker\":{},\"parse_failed\":{},\"panes\":{}}}\n",
+        ok,
+        json_escape(name),
+        stats.enriched,
+        stats.already_pinned,
+        stats.missing_marker,
+        stats.parse_failed,
+        panes_json
+    )
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// Drop the `start_suspended` child node so the pane's command runs immediately on
@@ -1815,5 +2240,268 @@ mod tests {
             enrich_layout(agy_layout, &resolver_some(), &EnrichConfig::default());
         assert_eq!(compat_stats, EnrichStats::default());
         assert!(!compat_res.contains("--resume"));
+    }
+
+    // -------------------------------------------------------------------------
+    // AC-UI-002 & AC-UI-003: ExitBehavior (Shell / CloseOnExit), 2nd-snap
+    // idempotency on wrapped panes, extra args quoting, and EnrichStats.panes
+    // -------------------------------------------------------------------------
+    #[test]
+    fn test_ac_ui_002_exit_behavior_parse() {
+        assert_eq!(ExitBehavior::parse("shell"), ExitBehavior::Shell);
+        assert_eq!(ExitBehavior::parse("SHELL"), ExitBehavior::Shell);
+        assert_eq!(ExitBehavior::parse("shell-on-exit"), ExitBehavior::Shell);
+        assert_eq!(ExitBehavior::parse("close"), ExitBehavior::CloseOnExit);
+        assert_eq!(
+            ExitBehavior::parse("close-on-exit"),
+            ExitBehavior::CloseOnExit
+        );
+        assert_eq!(
+            ExitBehavior::parse("close_on_exit"),
+            ExitBehavior::CloseOnExit
+        );
+        assert_eq!(ExitBehavior::parse("default"), ExitBehavior::Default);
+        assert_eq!(ExitBehavior::parse("keep-banner"), ExitBehavior::Default);
+        assert_eq!(ExitBehavior::parse("unknown"), ExitBehavior::Default);
+    }
+
+    #[test]
+    fn test_ac_ui_002_shell_exit_behavior_wraps_agent_panes_and_quotes_args() {
+        let input = r#"layout {
+    cwd "/home/user"
+    pane command="agy" cwd="project-a" {
+        start_suspended true
+    }
+    pane command="/usr/local/bin/claude" cwd="project-b" {
+        args "--model" "sonnet 4" "--system-prompt" "don't panic"
+        start_suspended true
+    }
+    pane command="vim" cwd="project-a" {
+        start_suspended true
+    }
+}
+"#;
+        let shell_cfg = EnrichConfig {
+            auto_enter: true,
+            exit_behavior: ExitBehavior::Shell,
+            shell: "/bin/zsh",
+            ..EnrichConfig::default()
+        };
+        let (result, stats) =
+            enrich_layout_with_agents(input, &agent_resolver_both(), &shell_cfg);
+
+        assert_eq!(stats.enriched, 2);
+        assert_eq!(stats.already_pinned, 0);
+        assert_eq!(stats.missing_marker, 0);
+        assert!(
+            result.contains(r#"command="/bin/zsh""#),
+            "enriched panes must be wrapped in configured shell:\n{}",
+            result
+        );
+        assert!(
+            result.contains(&format!(
+                r#"args "-ic" "agy --resume {}; exec /bin/zsh""#,
+                AGY_UUID
+            )),
+            "agy pane must be shell-wrapped with exec:\n{}",
+            result
+        );
+        assert!(
+            result.contains(&format!(
+                r#"args "-ic" "/usr/local/bin/claude --resume {} --model 'sonnet 4' --system-prompt 'don'\\''t panic'; exec /bin/zsh""#,
+                UUID
+            )),
+            "extra args with spaces and single quotes must be safely quoted:\n{}",
+            result
+        );
+        // Non-agent pane (vim) must remain untouched with start_suspended
+        assert!(result.contains(r#"command="vim""#));
+        assert!(result.contains("start_suspended"));
+        // Output must still be valid KDL v1
+        assert!(KdlDocument::parse_v1(&result).is_ok());
+
+        // Empty shell string defaults to "bash"
+        let empty_shell_cfg = EnrichConfig {
+            auto_enter: true,
+            exit_behavior: ExitBehavior::Shell,
+            shell: "",
+            ..EnrichConfig::default()
+        };
+        let (bash_res, _) =
+            enrich_layout_with_agents(input, &agent_resolver_both(), &empty_shell_cfg);
+        assert!(bash_res.contains(r#"command="bash""#));
+        assert!(bash_res.contains("; exec bash"));
+    }
+
+    #[test]
+    fn test_ac_ui_002_second_snap_idempotency_on_shell_wrapped_panes() {
+        let input = r#"layout {
+    cwd "/home/user"
+    pane command="agy" cwd="project-a" {
+        start_suspended true
+    }
+    pane command="claude" cwd="project-b" {
+        args "--model" "opus"
+        start_suspended true
+    }
+}
+"#;
+        let shell_cfg = EnrichConfig {
+            auto_enter: true,
+            exit_behavior: ExitBehavior::Shell,
+            shell: "fish",
+            ..EnrichConfig::default()
+        };
+        let (first_snap, first_stats) =
+            enrich_layout_with_agents(input, &agent_resolver_both(), &shell_cfg);
+        assert_eq!(first_stats.enriched, 2);
+
+        // Simulate Zellij dumping the restored layout with start_suspended true added back
+        let dumped_again = first_snap.replace(
+            r#"; exec fish""#,
+            "; exec fish\"\n        start_suspended true",
+        );
+        let (second_snap, second_stats) =
+            enrich_layout_with_agents(&dumped_again, &agent_resolver_both(), &shell_cfg);
+
+        assert_eq!(second_stats.enriched, 0);
+        assert_eq!(second_stats.already_pinned, 2);
+        assert_eq!(second_stats.missing_marker, 0);
+        assert_eq!(second_stats.panes.len(), 2);
+        assert_eq!(second_stats.panes[0].agent, AgentKind::Agy);
+        assert_eq!(second_stats.panes[0].cwd, "/home/user/project-a");
+        assert_eq!(
+            second_stats.panes[0].session_id.as_deref(),
+            Some(AGY_UUID)
+        );
+        assert_eq!(second_stats.panes[0].status, PaneStatus::AlreadyPinned);
+        assert_eq!(second_stats.panes[1].agent, AgentKind::Claude);
+        assert_eq!(second_stats.panes[1].cwd, "/home/user/project-b");
+        assert_eq!(
+            second_stats.panes[1].session_id.as_deref(),
+            Some(UUID)
+        );
+        assert_eq!(second_stats.panes[1].status, PaneStatus::AlreadyPinned);
+
+        // Must NOT double-wrap (`fish -ic "fish -ic ..."`)
+        assert!(
+            !second_snap.contains("fish -ic"),
+            "must not double-wrap shell-wrapped pane:\n{}",
+            second_snap
+        );
+        // Must honor auto_enter by dropping start_suspended
+        assert!(
+            !second_snap.contains("start_suspended"),
+            "auto_enter must drop start_suspended on shell-wrapped pane:\n{}",
+            second_snap
+        );
+    }
+
+    #[test]
+    fn test_ac_ui_002_close_on_exit_behavior() {
+        let input = r#"layout {
+    cwd "/home/user"
+    pane command="agy" cwd="project-a" {
+        start_suspended true
+    }
+    pane command="claude" cwd="project-b" {
+        args "--resume" "already-1111"
+        start_suspended true
+    }
+    pane command="claude" cwd="no-marker-dir" {
+        start_suspended true
+    }
+}
+"#;
+        let close_cfg = EnrichConfig {
+            auto_enter: true,
+            exit_behavior: ExitBehavior::CloseOnExit,
+            ..EnrichConfig::default()
+        };
+        let resolver = |agent: AgentKind, cwd: &str| match (agent, cwd) {
+            (AgentKind::Agy, "/home/user/project-a") => Some(AGY_UUID.to_string()),
+            _ => None,
+        };
+        let (result, stats) = enrich_layout_with_agents(input, &resolver, &close_cfg);
+
+        assert_eq!(stats.enriched, 1);
+        assert_eq!(stats.already_pinned, 1);
+        assert_eq!(stats.missing_marker, 1);
+        // Enriched and already-pinned panes get `close_on_exit true` (2 occurrences)
+        assert_eq!(
+            result.matches("close_on_exit true").count(),
+            2,
+            "enriched and already-pinned panes must get close_on_exit true:\n{}",
+            result
+        );
+        assert!(KdlDocument::parse_v1(&result).is_ok());
+    }
+
+    #[test]
+    fn test_ac_ui_003_enrich_stats_panes_and_status_json() {
+        let input = r#"layout {
+    cwd "/home/user"
+    pane command="agy" cwd="proj-a" {
+        start_suspended true
+    }
+    pane command="claude" cwd="proj-b" {
+        args "--resume" "pinned-9999-aaaa"
+        start_suspended true
+    }
+    pane command="claude" cwd="proj-missing" {
+        start_suspended true
+    }
+}
+"#;
+        let resolver = |agent: AgentKind, cwd: &str| match (agent, cwd) {
+            (AgentKind::Agy, "/home/user/proj-a") => Some(AGY_UUID.to_string()),
+            _ => None,
+        };
+        let (_, stats) = enrich_layout_with_agents(input, &resolver, &cfg(true));
+        assert_eq!(stats.enriched, 1);
+        assert_eq!(stats.already_pinned, 1);
+        assert_eq!(stats.missing_marker, 1);
+        assert_eq!(stats.panes.len(), 3);
+
+        assert_eq!(
+            stats.panes[0],
+            EnrichedPane {
+                agent: AgentKind::Agy,
+                cwd: "/home/user/proj-a".to_string(),
+                session_id: Some(AGY_UUID.to_string()),
+                status: PaneStatus::Enriched,
+            }
+        );
+        assert_eq!(
+            stats.panes[1],
+            EnrichedPane {
+                agent: AgentKind::Claude,
+                cwd: "/home/user/proj-b".to_string(),
+                session_id: Some("pinned-9999-aaaa".to_string()),
+                status: PaneStatus::AlreadyPinned,
+            }
+        );
+        assert_eq!(
+            stats.panes[2],
+            EnrichedPane {
+                agent: AgentKind::Claude,
+                cwd: "/home/user/proj-missing".to_string(),
+                session_id: None,
+                status: PaneStatus::MissingMarker,
+            }
+        );
+
+        let json = format_status_json("work-snap", &stats, true);
+        assert!(json.contains(r#""ok":true"#));
+        assert!(json.contains(r#""name":"work-snap""#));
+        assert!(json.contains(r#""enriched":1"#));
+        assert!(json.contains(r#""already_pinned":1"#));
+        assert!(json.contains(r#""missing_marker":1"#));
+        assert!(json.contains(r#""parse_failed":false"#));
+        assert!(json.contains(r#""panes":["#));
+        assert!(json.contains(r#""agent":"agy""#));
+        assert!(json.contains(r#""cwd":"/home/user/proj-a""#));
+        assert!(json.contains(r#""session_id":null"#));
+        assert!(json.contains(r#""status":"missing_marker""#));
     }
 }
