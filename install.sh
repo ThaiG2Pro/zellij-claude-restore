@@ -32,6 +32,8 @@ HOOK_SRC="$SCRIPT_DIR/hooks/session-marker.py"
 HOOK_DST="$HOME/.claude/hooks/zellij-claude-session-marker.py"
 AGY_HOOK_SRC="$SCRIPT_DIR/hooks/agy-session-marker.py"
 AGY_HOOK_DST="$HOME/.gemini/config/hooks/zellij-agy-session-marker.py"
+PROMPT_SRC="$SCRIPT_DIR/scripts/snap-prompt.sh"
+PROMPT_DST="$PLUGIN_DIR/snap-prompt.sh"
 
 say()  { printf '\033[1;36m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33m!  \033[0m %s\n' "$*"; }
@@ -150,6 +152,12 @@ if [ -f "$AGY_HOOK_SRC" ]; then
 else
     warn "agy hook source not found at $AGY_HOOK_SRC — skipping hook copy"
 fi
+if [ -f "$PROMPT_SRC" ]; then
+    install -D -m 0755 "$PROMPT_SRC" "$PROMPT_DST"
+    say "Installed floating snapshot prompt script at $PROMPT_DST"
+else
+    warn "snap-prompt.sh not found at $PROMPT_SRC — skipping prompt script copy"
+fi
 
 # --- 5. manual steps ------------------------------------------------------
 cat <<EOF
@@ -198,8 +206,10 @@ cat <<EOF
 3) Open a NEW shell (or \`source\` your rc) so \`snap\` is available.
 
 Usage:
-   snap <name>        # save current Zellij + Claude/agy layout as <name>
-   snap-list          # list snapshots
-   zellij --layout <name>   # restore (claude/agy panes resume via --resume)
+   snap <name>                # save current Zellij + Claude/agy layout as <name>
+   snap-restore [<name>]      # restore into fixed session (with picker + conflict checks)
+   snap-list                  # list snapshots
+   snap-doctor                # check plugin, permissions, hooks, markers & sessions
+   zellij --layout <name>     # raw Zellij restore (claude/agy panes resume via --resume)
 ────────────────────────────────────────────────────────────────────────
 EOF

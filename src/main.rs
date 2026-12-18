@@ -28,6 +28,10 @@ struct State {
     claude_command: String,
     /// Command basename treated as Antigravity CLI (default "agy").
     agy_command: String,
+    /// Default exit behavior for restored agent panes (default `Default`).
+    exit_behavior_default: enrich::ExitBehavior,
+    /// Default shell for `ExitBehavior::Shell` (default "bash").
+    shell_default: String,
 }
 
 #[cfg(not(test))]
@@ -37,6 +41,8 @@ impl Default for State {
             auto_enter_default: true,
             claude_command: "claude".to_string(),
             agy_command: "agy".to_string(),
+            exit_behavior_default: enrich::ExitBehavior::Default,
+            shell_default: "bash".to_string(),
         }
     }
 }
@@ -68,6 +74,16 @@ impl ZellijPlugin for State {
             .filter(|s| !s.is_empty())
         {
             self.agy_command = v.to_string();
+        }
+        if let Some(v) = configuration.get("exit_behavior") {
+            self.exit_behavior_default = enrich::ExitBehavior::parse(v);
+        }
+        if let Some(v) = configuration
+            .get("shell")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+        {
+            self.shell_default = v.to_string();
         }
         // dump_session_layout / save_layout are synchronous request/response calls
         // (they block on host_run_plugin_command), so no event subscription is needed.
@@ -119,10 +135,25 @@ impl ZellijPlugin for State {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(self.agy_command.as_str());
 
+            let exit_behavior = pipe_message
+                .args
+                .get("exit_behavior")
+                .map(|v| enrich::ExitBehavior::parse(v))
+                .unwrap_or(self.exit_behavior_default);
+
+            let shell = pipe_message
+                .args
+                .get("shell")
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(self.shell_default.as_str());
+
             let cfg = enrich::EnrichConfig {
                 auto_enter,
                 claude_command,
                 agy_command,
+                exit_behavior,
+                shell,
             };
 
             // dump_session_layout() returns the layout KDL synchronously — the result
@@ -175,10 +206,7 @@ register_plugin!(State);
 /// is ignored — the snapshot save is what matters, feedback is a bonus.
 #[cfg(not(test))]
 fn write_status(name: &str, stats: &enrich::EnrichStats, ok: bool) {
-    let json = format!(
-        "{{\"ok\":{},\"name\":{:?},\"enriched\":{},\"already_pinned\":{},\"missing_marker\":{},\"parse_failed\":{}}}\n",
-        ok, name, stats.enriched, stats.already_pinned, stats.missing_marker, stats.parse_failed
-    );
+    let json = enrich::format_status_json(name, stats, ok);
     let path = format!("{}/.last-save.json", MARKER_DIR);
     let _ = std::fs::create_dir_all(MARKER_DIR);
     let _ = std::fs::write(&path, json);
